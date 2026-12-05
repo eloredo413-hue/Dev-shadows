@@ -1,5 +1,5 @@
 --[[
-	Real-Time Stencil Shadows (GUI edition)  v2
+	Real-Time Stencil Shadows (GUI edition)  v3
 	------------------------------------------------------------
 	A client-side recreation of the old Roblox stencil-shadow look:
 	hard, flat, evenly dark shadows cast by the sun (or moon) onto the
@@ -63,12 +63,11 @@ local Settings = {
 
 --// Constants
 local CHUNK_SIZE = 128
-local SURFACE_OFFSET = 0.05
-local WEDGE_THICKNESS = 0.02
+local SURFACE_OFFSET = 0.08
+local WEDGE_THICKNESS = 0.002 -- thin, so wedge sides never show as dark seams
 local MAX_RAY = 512
 local MAX_TRIS_PER_MESH = 5000
 local MIN_CAST_HEIGHT = 0.3   -- casters flush with a surface don't shadow it
-local MERGE_CAP = 300         -- max merged polygons per face before merging stops
 local MIN_AREA = 0.002
 
 --// State
@@ -274,8 +273,10 @@ end
 
 -- Union-by-subtraction: returns non-overlapping convex pieces covering
 -- the union of `polys`, minus anything covered by `blockerLists`.
+-- A grid keeps it fast, so there is no cap and nothing ever overlaps.
+local MERGE_CELL = 16
 local function mergePolys(polys, blockerLists)
-	local result = {}
+	local result, grid, big = {}, {}, {}
 	for _, P in polys do
 		local pieces = { P }
 		if blockerLists then
@@ -287,14 +288,52 @@ local function mergePolys(polys, blockerLists)
 				if #pieces == 0 then break end
 			end
 		end
-		if #pieces > 0 and #result < MERGE_CAP then
-			local n = #result
-			for k = 1, n do
-				pieces = subtract(pieces, result[k])
-				if #pieces == 0 then break end
+		if #pieces > 0 then
+			local seen = {}
+			local function against(cell)
+				for _, Q in cell do
+					if not seen[Q] then
+						seen[Q] = true
+						pieces = subtract(pieces, Q)
+						if #pieces == 0 then return true end
+					end
+				end
+				return false
+			end
+			local done = against(big)
+			if not done then
+				for gx = math.floor(P.x0 / MERGE_CELL), math.floor(P.x1 / MERGE_CELL) do
+					for gy = math.floor(P.y0 / MERGE_CELL), math.floor(P.y1 / MERGE_CELL) do
+						local cell = grid[gx * 1048576 + gy]
+						if cell and against(cell) then
+							done = true
+							break
+						end
+					end
+					if done then break end
+				end
 			end
 		end
-		for _, pc in pieces do result[#result + 1] = pc end
+		for _, pc in pieces do
+			result[#result + 1] = pc
+			local cx0, cx1 = math.floor(pc.x0 / MERGE_CELL), math.floor(pc.x1 / MERGE_CELL)
+			local cy0, cy1 = math.floor(pc.y0 / MERGE_CELL), math.floor(pc.y1 / MERGE_CELL)
+			if (cx1 - cx0 + 1) * (cy1 - cy0 + 1) > 256 then
+				big[#big + 1] = pc -- huge sunset shadows: checked against everything
+			else
+				for gx = cx0, cx1 do
+					for gy = cy0, cy1 do
+						local k = gx * 1048576 + gy
+						local cell = grid[k]
+						if not cell then
+							cell = {}
+							grid[k] = cell
+						end
+						cell[#cell + 1] = pc
+					end
+				end
+			end
+		end
 	end
 	return result
 end
@@ -437,24 +476,99 @@ local function castRay(origin, dirU, params, allowDynamic)
 	return nil
 end
 
---// Shadow polygons for one caster.
---// Block faces go into `faces` (2D polygons, merged later);
---// other receivers (terrain, meshes) go straight into `loose` triangles.
-local function getFace(faces, inst, f)
-	local byInst = faces[inst]
-	if not byInst then
-		byInst = {}
-		faces[inst] = byInst
+--==================================================================
+--// Planes. Every shadow is stored on a plane shared by ALL coplanar
+--// surfaces (keyed by rounded normal + distance), so shadows falling
+--// on touching or overlapping parts are merged together too.
+--==================================================================
+local planeCache = {}
+local function getPlane(n, point)
+	local nx = math.floor(n.X * 400 + 0.5)
+	local ny = math.floor(n.Y * 400 + 0.5)
+	local nz = math.floor(n.Z * 400 + 0.5)
+	local dk = math.floor(point:Dot(n) * 10 + 0.5) -- 0.1 stud steps
+	local key = nx .. "," .. ny .. "," .. nz .. ":" .. dk
+	local pl = planeCache[key]
+	if not pl then
+		local nr = Vector3.new(nx, ny, nz)
+		nr = nr.Magnitude > 0 and nr.Unit or Vector3.yAxis
+		local u, v = perpBasis(nr)
+		pl = { key = key, n = nr, d = dk / 10, u = u, v = v }
+		planeCache[key] = pl
 	end
-	local e = byInst[f.key]
-	if not e then
-		e = { n = f.n, c = f.c, e1 = f.e1, e2 = f.e2, polys = {} }
-		byInst[f.key] = e
-	end
-	return e
+	return pl
 end
 
-local function casterShadows(part, L, params, allowDynamic, faces, loose)
+-- the receiving block face as a CCW rectangle in plane coordinates
+local function faceRect(f, pl)
+	local c, a, b = f.c, f.e1 * f.h1, f.e2 * f.h2
+	local ws = { c + a + b, c - a + b, c - a - b, c + a - b }
+	local r = {}
+	for i, w in ws do r[i] = { w:Dot(pl.u), w:Dot(pl.v) } end
+	if area2D(r) < 0 then r[2], r[4] = r[4], r[2] end
+	return r
+end
+
+-- shadow polygon of `pts` (caster points) on plane `pl`, clipped to `rect`
+local function shadowPoly(pts, dirU, pl, rect)
+	local n = pl.n
+	local denom = dirU:Dot(n)
+	if denom > -0.05 then return nil end -- surface faces away from the light
+
+	-- casters flush with / below this surface don't shadow it
+	local maxH = -math.huge
+	for _, p in pts do
+		local h = p:Dot(n) - pl.d
+		if h > maxH then maxH = h end
+	end
+	if maxH < MIN_CAST_HEIGHT then return nil end
+
+	local proj = {}
+	for _, o in pts do
+		local t = (pl.d - o:Dot(n)) / denom
+		if t > -0.1 and t < MAX_RAY then
+			local q = o + dirU * t
+			proj[#proj + 1] = { q:Dot(pl.u), q:Dot(pl.v) }
+		end
+	end
+	if #proj < 3 then return nil end
+	local poly = hull2D(proj)
+	if rect then
+		for i = 1, 4 do
+			if #poly < 3 then break end
+			poly = clipEdge(poly, rect[i], rect[i % 4 + 1], true)
+		end
+	end
+	if #poly < 3 or area2D(poly) <= MIN_AREA then return nil end
+	return withBox(poly)
+end
+
+local function addPoly(faces, pl, poly)
+	local e = faces[pl.key]
+	if not e then
+		e = { pl = pl, polys = {} }
+		faces[pl.key] = e
+	end
+	e.polys[#e.polys + 1] = poly
+end
+
+-- plane + clip rectangle for a receiver hit
+local function receiverPlane(inst, normal, avgPoint, hits)
+	if inst == Terrain then
+		return getPlane(normal, avgPoint), nil
+	end
+	local f = blockFace(inst, normal)
+	if f then
+		local pl = getPlane(f.n, f.c)
+		return pl, faceRect(f, pl)
+	end
+	-- non-block receiver: a single hit on a small curved part would float
+	if hits < 2 and inst.Size.Magnitude < 12 then return nil end
+	return getPlane(normal, avgPoint), nil
+end
+
+--// Shadow polygons for one map / loose part (raycast per sample point)
+local function casterShadows(part, L, params, allowDynamic, faces)
 	local pts = samplePoints(part, L)
 	local dirU = -L
 	local back = L * 0.08
@@ -476,7 +590,7 @@ local function casterShadows(part, L, params, allowDynamic, faces, loose)
 			end
 			local g = byInst[key]
 			if not g then
-				g = { inst = inst, face = face, sumP = Vector3.zero, sumN = Vector3.zero, c = 0 }
+				g = { inst = inst, sumP = Vector3.zero, sumN = Vector3.zero, c = 0 }
 				byInst[key] = g
 				groups[#groups + 1] = g
 			end
@@ -487,129 +601,286 @@ local function casterShadows(part, L, params, allowDynamic, faces, loose)
 	end
 
 	for _, g in groups do
-		local f = g.face
-		local n, p0
-		if f then
-			n, p0 = f.n, f.c
-		else
-			if g.inst ~= Terrain and g.c < 2 and g.inst.Size.Magnitude < 30 then
-				continue -- one hit on a small curved receiver: skip, avoids floating shadows
-			end
-			n = g.sumN.Magnitude > 1e-4 and g.sumN.Unit or Vector3.yAxis
-			p0 = g.sumP / g.c
-		end
-
-		local denom = dirU:Dot(n)
-		if denom > -0.05 then continue end -- surface faces away from the light
-
-		-- a caster flush with / below this surface (floor tiles next to
-		-- each other, stacked ground) does not shadow it
-		local maxH = -math.huge
-		for _, p in pts do
-			local h = (p - p0):Dot(n)
-			if h > maxH then maxH = h end
-		end
-		if maxH < MIN_CAST_HEIGHT then continue end
-
-		if f then
-			local proj = {}
-			for _, o in origins do
-				local t = (p0 - o):Dot(n) / denom
-				if t > -0.05 and t < MAX_RAY then
-					local q = o + dirU * t - f.c
-					proj[#proj + 1] = { q:Dot(f.e1), q:Dot(f.e2) }
-				end
-			end
-			if #proj >= 3 then
-				local poly = hull2D(proj)
-				if #poly >= 3 then poly = clipAxis(poly, 1, f.h1, true) end
-				if #poly >= 3 then poly = clipAxis(poly, 1, -f.h1, false) end
-				if #poly >= 3 then poly = clipAxis(poly, 2, f.h2, true) end
-				if #poly >= 3 then poly = clipAxis(poly, 2, -f.h2, false) end
-				if #poly >= 3 and area2D(poly) > MIN_AREA then
-					local e = getFace(faces, g.inst, f)
-					e.polys[#e.polys + 1] = withBox(poly)
-				end
-			end
-		else
-			local u, v = perpBasis(n)
-			local proj = {}
-			for _, o in origins do
-				local t = (p0 - o):Dot(n) / denom
-				if t > -0.05 and t < MAX_RAY then
-					local q = o + dirU * t
-					proj[#proj + 1] = { q:Dot(u), q:Dot(v), q }
-				end
-			end
-			if #proj >= 3 then
-				local h = hull2D(proj)
-				if #h >= 3 then
-					local off = n * SURFACE_OFFSET
-					local a = h[1][3] + off
-					for k = 2, #h - 1 do
-						loose[#loose + 1] = a
-						loose[#loose + 1] = h[k][3] + off
-						loose[#loose + 1] = h[k + 1][3] + off
-					end
-				end
-			end
+		local n = g.sumN.Magnitude > 1e-4 and g.sumN.Unit or Vector3.yAxis
+		local pl, rect = receiverPlane(g.inst, n, g.sumP / g.c, g.c)
+		if pl then
+			local poly = shadowPoly(origins, dirU, pl, rect)
+			if poly then addPoly(faces, pl, poly) end
 		end
 	end
 end
 
 local function faceTris(e, polys, out)
-	local base = e.c + e.n * SURFACE_OFFSET
-	local e1, e2 = e.e1, e.e2
+	local pl = e.pl
+	local base = pl.n * (pl.d + SURFACE_OFFSET)
+	local u, v = pl.u, pl.v
 	for _, P in polys do
-		local a = base + e1 * P[1][1] + e2 * P[1][2]
+		local a = base + u * P[1][1] + v * P[1][2]
 		for k = 2, #P - 1 do
 			out[#out + 1] = a
-			out[#out + 1] = base + e1 * P[k][1] + e2 * P[k][2]
-			out[#out + 1] = base + e1 * P[k + 1][1] + e2 * P[k + 1][2]
+			out[#out + 1] = base + u * P[k][1] + v * P[k][2]
+			out[#out + 1] = base + u * P[k + 1][1] + v * P[k + 1][2]
 		end
 	end
 end
 
---// Static registry (lets live shadows avoid stacking on map shadows)
-local function regRemoveChunk(ch)
-	for _, r in ch.regs do
-		local byI = staticReg[r[1]]
-		if byI then
-			local byF = byI[r[2]]
-			if byF then
-				byF[ch.key] = nil
-				if next(byF) == nil then byI[r[2]] = nil end
+--==================================================================
+--// Character silhouettes. Body parts, accessories, packages and held
+--// tools use their real mesh shape when Roblox lets the mesh load;
+--// otherwise a rounded shape that matches the part.
+--==================================================================
+local function fibDirs(n)
+	local t = {}
+	for i = 0, n - 1 do
+		local y = 1 - (i + 0.5) / n * 2
+		local r = math.sqrt(1 - y * y)
+		local th = i * 2.399963
+		t[#t + 1] = Vector3.new(math.cos(th) * r, y, math.sin(th) * r)
+	end
+	return t
+end
+local MESH_DIRS = fibDirs(90)
+local ROUND_DIRS = fibDirs(40)
+
+local meshCache = {}   -- normalized id -> data | true (loading) | false (failed)
+local meshLoading = 0
+
+local function normalizeId(id)
+	if type(id) == "number" then
+		return id > 0 and ("rbxassetid://" .. id) or nil
+	end
+	if type(id) ~= "string" or id == "" then return nil end
+	local num = id:match("id=(%d+)") or id:match("(%d+)%s*$")
+	return num and ("rbxassetid://" .. num) or nil
+end
+
+-- keep only the points that stick out furthest in 90 directions:
+-- a few dozen points that trace the mesh's outline from any angle
+local function extremePoints(verts)
+	local out, seen = {}, {}
+	for _, d in MESH_DIRS do
+		local best, bestDot = nil, -math.huge
+		for _, p in verts do
+			local k = p:Dot(d)
+			if k > bestDot then best, bestDot = p, k end
+		end
+		if best and not seen[best] then
+			seen[best] = true
+			out[#out + 1] = best
+		end
+	end
+	return out
+end
+
+local function loadMesh(id)
+	if meshLoading >= 2 then return end -- try again on a later frame
+	meshCache[id] = true
+	meshLoading += 1
+	task.spawn(function()
+		local em
+		local ok = pcall(function() em = AssetService:CreateEditableMeshAsync(Content.fromUri(id)) end)
+		if not ok or not em then
+			ok = pcall(function() em = AssetService:CreateEditableMeshAsync(id) end)
+		end
+		local result = false
+		if ok and em then
+			pcall(function()
+				local verts = {}
+				local mn, mx
+				for _, vid in em:GetVertices() do
+					local p = em:GetPosition(vid)
+					verts[#verts + 1] = p
+					mn = mn and mn:Min(p) or p
+					mx = mx and mx:Max(p) or p
+				end
+				if #verts >= 4 then
+					result = { pts = extremePoints(verts), center = (mn + mx) / 2, size = mx - mn }
+				end
+			end)
+			pcall(function() em:Destroy() end)
+		end
+		meshCache[id] = result
+		meshLoading -= 1
+	end)
+end
+
+local function getMesh(rawId)
+	local id = normalizeId(rawId)
+	if not id then return nil end
+	local m = meshCache[id]
+	if m == nil then
+		loadMesh(id)
+		return nil
+	end
+	if m == true or m == false then return nil end
+	return m
+end
+
+local function sgnPow(x)
+	return (x < 0 and -1 or 1) * math.abs(x) ^ 0.35
+end
+
+local function roundedBox(cf, h, out)
+	for _, d in ROUND_DIRS do
+		out[#out + 1] = cf * Vector3.new(sgnPow(d.X) * h.X, sgnPow(d.Y) * h.Y, sgnPow(d.Z) * h.Z)
+	end
+end
+
+local function ellipsoid(cf, h, out)
+	for _, d in ROUND_DIRS do
+		out[#out + 1] = cf * (d * h)
+	end
+end
+
+local function headShape(cf, r, hh, out)
+	for _, ring in { { hh, 0.78 }, { hh * 0.7, 1 }, { -hh * 0.7, 1 }, { -hh, 0.78 } } do
+		for i = 1, 14 do
+			local a = i / 14 * math.pi * 2
+			out[#out + 1] = cf * Vector3.new(math.cos(a) * r * ring[2], ring[1], math.sin(a) * r * ring[2])
+		end
+	end
+end
+
+local function safeDiv(a, b)
+	return Vector3.new(
+		b.X > 1e-4 and a.X / b.X or 1,
+		b.Y > 1e-4 and a.Y / b.Y or 1,
+		b.Z > 1e-4 and a.Z / b.Z or 1
+	)
+end
+
+-- world-space outline points for one character part
+local function characterShape(p, packageMesh, L)
+	local cf = p.CFrame
+	local out = {}
+
+	if packageMesh then -- R6 package limb (CharacterMesh)
+		local m = getMesh(packageMesh)
+		if m then
+			for _, v in m.pts do out[#out + 1] = cf * v end
+			return out
+		end
+		roundedBox(cf, p.Size * 0.5, out)
+		return out
+	end
+
+	if p:IsA("MeshPart") then
+		local m = getMesh(p.MeshId)
+		if m then
+			local scale = safeDiv(p.Size, m.size)
+			for _, v in m.pts do out[#out + 1] = cf * ((v - m.center) * scale) end
+			return out
+		end
+		roundedBox(cf, p.Size * 0.5, out)
+		return out
+	end
+
+	local sm = p:FindFirstChildOfClass("SpecialMesh")
+	if sm then
+		local t = sm.MeshType
+		if t == Enum.MeshType.FileMesh then
+			local m = getMesh(sm.MeshId)
+			if m then
+				local off = sm.Offset
+				local sc = sm.Scale
+				for _, v in m.pts do out[#out + 1] = cf * (v * sc + off) end
+				return out
 			end
-			if next(byI) == nil then staticReg[r[1]] = nil end
+			ellipsoid(cf, p.Size * 0.5, out)
+			return out
+		elseif t == Enum.MeshType.Head then
+			local s = p.Size * sm.Scale
+			headShape(cf * CFrame.new(sm.Offset), math.min(s.X, s.Z) * 0.5, s.Y * 0.5, out)
+			return out
+		elseif t == Enum.MeshType.Sphere then
+			ellipsoid(cf * CFrame.new(sm.Offset), p.Size * sm.Scale * 0.5, out)
+			return out
+		end
+	end
+
+	if p:IsA("Part") and p.Shape == Enum.PartType.Ball then
+		ellipsoid(cf, Vector3.one * math.min(p.Size.X, p.Size.Y, p.Size.Z) * 0.5, out)
+		return out
+	end
+	-- plain blocks (classic R6 limbs, tool parts) stay sharp
+	return samplePoints(p, L)
+end
+
+--==================================================================
+--// Static registry: map shadows per plane, so live shadows can avoid
+--// stacking on top of them. Indexed in a grid for fast lookups.
+--==================================================================
+local GRID = 24
+
+local function regRemoveChunk(ch)
+	for _, key in ch.regs do
+		local e = staticReg[key]
+		if e then
+			e.chunks[ch.key] = nil
+			e.grid = nil
+			if next(e.chunks) == nil then staticReg[key] = nil end
 		end
 	end
 	ch.regs = {}
 end
 
-local function regBlockers(inst, fkey, exceptKey)
-	local byI = staticReg[inst]
-	local byF = byI and byI[fkey]
-	if not byF then return nil end
+local function regAdd(ch, pl, polys)
+	if #polys == 0 then return end
+	local e = staticReg[pl.key]
+	if not e then
+		e = { chunks = {} }
+		staticReg[pl.key] = e
+	end
+	e.chunks[ch.key] = polys
+	e.grid = nil
+	ch.regs[#ch.regs + 1] = pl.key
+end
+
+-- map shadows on this plane from every other chunk
+local function regOtherChunks(key, exceptKey)
+	local e = staticReg[key]
+	if not e then return nil end
 	local lists = {}
-	for k, list in byF do
+	for k, list in e.chunks do
 		if k ~= exceptKey then lists[#lists + 1] = list end
 	end
 	return lists
 end
 
-local function regAdd(ch, inst, fkey, polys)
-	local byI = staticReg[inst]
-	if not byI then
-		byI = {}
-		staticReg[inst] = byI
+-- map shadows on this plane near a box (for live shadows)
+local function regNear(key, x0, y0, x1, y1)
+	local e = staticReg[key]
+	if not e then return nil end
+	if not e.grid then
+		local grid = {}
+		for _, list in e.chunks do
+			for _, Q in list do
+				for gx = math.floor(Q.x0 / GRID), math.floor(Q.x1 / GRID) do
+					for gy = math.floor(Q.y0 / GRID), math.floor(Q.y1 / GRID) do
+						local k = gx .. ":" .. gy
+						local cell = grid[k]
+						if not cell then
+							cell = {}
+							grid[k] = cell
+						end
+						cell[#cell + 1] = Q
+					end
+				end
+			end
+		end
+		e.grid = grid
 	end
-	local byF = byI[fkey]
-	if not byF then
-		byF = {}
-		byI[fkey] = byF
+	local lists, seen = {}, {}
+	for gx = math.floor(x0 / GRID), math.floor(x1 / GRID) do
+		for gy = math.floor(y0 / GRID), math.floor(y1 / GRID) do
+			local cell = e.grid[gx .. ":" .. gy]
+			if cell and not seen[cell] then
+				seen[cell] = true
+				lists[#lists + 1] = cell
+			end
+		end
 	end
-	byF[ch.key] = polys
-	ch.regs[#ch.regs + 1] = { inst, fkey }
+	return lists
 end
 
 --==================================================================
@@ -887,30 +1158,28 @@ local function buildChunk(ch, L)
 	local list = {}
 	for p in ch.parts do list[#list + 1] = p end
 
-	local faces, loose = {}, {}
+	local faces = {}
 	for _, p in list do
 		if not running then return end
 		if p.Parent and ch.parts[p] and canCast(p) then
 			local i = info[p]
 			if i then i.cf = p.CFrame end
-			casterShadows(p, L, staticParams, false, faces, loose)
+			casterShadows(p, L, staticParams, false, faces)
 			budget()
 		end
 	end
 	if not running then return end
 
 	regRemoveChunk(ch)
-	local tris = loose
-	for inst, byKey in faces do
-		for fkey, e in byKey do
-			local polys = e.polys
-			if Settings.MergeOverlaps then
-				polys = mergePolys(polys, regBlockers(inst, fkey, ch.key))
-				budget()
-			end
-			regAdd(ch, inst, fkey, polys)
-			faceTris(e, polys, tris)
+	local tris = {}
+	for key, e in faces do
+		local polys = e.polys
+		if Settings.MergeOverlaps then
+			polys = mergePolys(polys, regOtherChunks(key, ch.key))
+			budget()
 		end
+		regAdd(ch, e.pl, polys)
+		faceTris(e, polys, tris)
 	end
 
 	local newMeshes = bake(tris, StaticFolder, budget)
@@ -951,22 +1220,62 @@ local function clearPool(from)
 	end
 end
 
+local PACKAGE_LIMBS = {
+	[Enum.BodyPart.Head] = "Head",
+	[Enum.BodyPart.Torso] = "Torso",
+	[Enum.BodyPart.LeftArm] = "Left Arm",
+	[Enum.BodyPart.RightArm] = "Right Arm",
+	[Enum.BodyPart.LeftLeg] = "Left Leg",
+	[Enum.BodyPart.RightLeg] = "Right Leg",
+}
+
+-- body parts, accessories and held tools, plus R6 package meshes
 local function getCharacterParts(m)
 	local c = charParts[m]
 	local now = os.clock()
 	if c and now - c.t < 1 then return c.list end
+	local packages = {}
+	for _, cm in m:GetChildren() do
+		if cm:IsA("CharacterMesh") and cm.MeshId > 0 then
+			local limb = PACKAGE_LIMBS[cm.BodyPart]
+			if limb then packages[limb] = cm.MeshId end
+		end
+	end
 	local list = {}
 	for _, d in m:GetDescendants() do
 		if d:IsA("BasePart") and d.Name ~= "HumanoidRootPart" then
-			list[#list + 1] = d
+			local pkg = d.Parent == m and packages[d.Name] or nil
+			if pkg and d:FindFirstChildOfClass("SpecialMesh") then pkg = nil end
+			list[#list + 1] = { part = d, package = pkg }
 		end
 	end
 	charParts[m] = { list = list, t = now }
 	return list
 end
 
+-- one ray per part finds the surface under it; the part's real outline
+-- is then projected onto that surface (cheap, so it can use many points)
+local function characterShadows(m, L, faces)
+	local dirU = -L
+	dynParams.FilterDescendantsInstances = { Root, m }
+	for _, entry in getCharacterParts(m) do
+		local p = entry.part
+		if p.Parent and canCast(p) then
+			local r = castRay(p.Position, dirU, dynParams, true)
+			if r then
+				local pl, rect = receiverPlane(r.Instance, r.Normal, r.Position, 1)
+				if pl then
+					local pts = characterShape(p, entry.package, L)
+					local poly = shadowPoly(pts, dirU, pl, rect)
+					if poly then addPoly(faces, pl, poly) end
+				end
+			end
+		end
+	end
+end
+
 local function updateDynamic(L)
-	local faces, loose = {}, {}
+	local faces = {}
 	local cp = camPos()
 	local range = Settings.RenderDistance
 
@@ -979,12 +1288,7 @@ local function updateDynamic(L)
 			end
 			local pivot = m:FindFirstChild("HumanoidRootPart") or m.PrimaryPart or m:FindFirstChildWhichIsA("BasePart")
 			if pivot and (pivot.Position - cp).Magnitude < range then
-				dynParams.FilterDescendantsInstances = { Root, m }
-				for _, p in getCharacterParts(m) do
-					if p.Parent and canCast(p) then
-						casterShadows(p, L, dynParams, true, faces, loose)
-					end
-				end
+				characterShadows(m, L, faces)
 			end
 		end
 	end
@@ -994,20 +1298,24 @@ local function updateDynamic(L)
 			if p.Parent and canCast(p) then
 				local m = p:FindFirstAncestorOfClass("Model")
 				dynParams.FilterDescendantsInstances = { Root, (m and m ~= workspace) and m or p }
-				casterShadows(p, L, dynParams, true, faces, loose)
+				casterShadows(p, L, dynParams, true, faces)
 			end
 		end
 	end
 
-	local tris = loose
-	for inst, byKey in faces do
-		for fkey, e in byKey do
-			local polys = e.polys
-			if Settings.MergeOverlaps then
-				polys = mergePolys(polys, regBlockers(inst, fkey, nil))
+	local tris = {}
+	for key, e in faces do
+		local polys = e.polys
+		if Settings.MergeOverlaps then
+			-- merge with each other, and cut away where map shadows already are
+			local x0, y0, x1, y1 = math.huge, math.huge, -math.huge, -math.huge
+			for _, P in polys do
+				x0, y0 = math.min(x0, P.x0), math.min(y0, P.y0)
+				x1, y1 = math.max(x1, P.x1), math.max(y1, P.y1)
 			end
-			faceTris(e, polys, tris)
+			polys = mergePolys(polys, regNear(key, x0, y0, x1, y1))
 		end
+		faceTris(e, polys, tris)
 	end
 
 	poolUsed = 0
@@ -1623,4 +1931,4 @@ connect(RunService.Heartbeat, function()
 	end
 end)
 
-print("[StencilShadows] v2 loaded (" .. (useEditable and "EditableMesh" or "part triangles") .. ")")
+print("[StencilShadows] v3 loaded (" .. (useEditable and "EditableMesh" or "part triangles") .. ")")
