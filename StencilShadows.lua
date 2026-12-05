@@ -47,12 +47,12 @@ end
 local Settings = {
 	Enabled = true,
 	Darkness = 0.5,           -- 0..1, how dark shadows are
-	RenderDistance = 450,     -- studs around the camera
-	Quality = 2,              -- 1..4, sample density
-	MovingRate = 30,          -- character / moving shadow updates per second
-	SunThreshold = 1.5,       -- degrees the light must move before re-baking
-	FrameBudget = 4,          -- ms of baking work per frame
-	MaxMoving = 60,           -- max loose/moving parts with live shadows
+	RenderDistance = 250,     -- studs around the camera
+	Quality = 1,              -- 1..3, sample density
+	MovingRate = 15,          -- character / moving shadow updates per second
+	SunThreshold = 3,         -- degrees the light must move before re-baking
+	FrameBudget = 2,          -- ms of baking work per frame
+	MaxMoving = 20,           -- max loose/moving parts with live shadows
 	MergeOverlaps = true,     -- stencil-style: overlaps never get darker
 	MoonShadows = true,
 	CharacterShadows = true,
@@ -66,9 +66,9 @@ local CHUNK_SIZE = 128
 local SURFACE_OFFSET = 0.05
 local WEDGE_THICKNESS = 0.02
 local MAX_RAY = 512
-local MAX_TRIS_PER_MESH = 8000
+local MAX_TRIS_PER_MESH = 5000
 local MIN_CAST_HEIGHT = 0.3   -- casters flush with a surface don't shadow it
-local MERGE_CAP = 600         -- max merged polygons per face before merging stops
+local MERGE_CAP = 300         -- max merged polygons per face before merging stops
 local MIN_AREA = 0.002
 
 --// State
@@ -1178,6 +1178,12 @@ local function label(parent, text, size, color)
 end
 
 local WIDTH, HEIGHT = 290, 420
+do -- fit phone screens (landscape phones are only ~360px tall)
+	local cam = workspace.CurrentCamera
+	local vh = cam and cam.ViewportSize.Y or 600
+	HEIGHT = math.clamp(vh - 60, 200, 420)
+	if UserInputService.TouchEnabled then WIDTH = 260 end
+end
 
 local Main = Instance.new("Frame")
 Main.Name = "Main"
@@ -1450,11 +1456,11 @@ makeToggle("Loose / moving parts", "MovingShadows")
 makeToggle("Transparent parts", "TransparentShadows", markAllDirty)
 
 header("PERFORMANCE")
-makeSlider("Render distance", "RenderDistance", 100, 1500, 25)
-makeSlider("Quality", "Quality", 1, 4, 1, markAllDirty)
-makeSlider("Live updates / sec", "MovingRate", 5, 60, 1)
-makeSlider("Max moving parts", "MaxMoving", 0, 300, 10)
-makeSlider("Frame budget (ms)", "FrameBudget", 1, 12, 1)
+makeSlider("Render distance", "RenderDistance", 100, 800, 25)
+makeSlider("Quality", "Quality", 1, 3, 1, markAllDirty)
+makeSlider("Live updates / sec", "MovingRate", 5, 30, 1)
+makeSlider("Max moving parts", "MaxMoving", 0, 100, 5)
+makeSlider("Frame budget (ms)", "FrameBudget", 1, 6, 1)
 makeSlider("Re-bake after sun moves (deg)", "SunThreshold", 0.5, 10, 0.5)
 
 header("ACTIONS")
