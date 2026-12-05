@@ -1,26 +1,26 @@
 --[[
-	Real-Time Stencil Shadows (GUI edition)
+	Real-Time Stencil Shadows (GUI edition)  v2
 	------------------------------------------------------------
 	A client-side recreation of the old Roblox stencil-shadow look:
-	hard, flat, uniformly dark shadows cast by the sun (or moon) onto
-	the map, players and loose parts.
+	hard, flat, evenly dark shadows cast by the sun (or moon) onto the
+	map, from the map, players and loose parts.
 
 	How it works
 	  * Every part is sampled (corners / edges / curve rings).
-	  * Each sample point is raycast away from the light to find where
-	    its shadow lands.
-	  * Hits are grouped per receiving surface, projected onto that
-	    surface's plane, wrapped in a convex hull, clipped to the
-	    receiving face and triangulated.
-	  * Static parts are grouped in map chunks and baked into
-	    EditableMeshes (falls back to wedge triangles when
-	    EditableMesh is not available).
-	  * Moving parts and characters use a pool of wedge triangles that
-	    is refreshed many times per second.
-	  * One Highlight over the whole shadow model merges overlapping
-	    shadows into one even darkness, like a stencil buffer did.
-	    A Humanoid inside the model keeps the Highlight drawing on the
-	    near-invisible shadow parts.
+	  * Each sample is raycast away from the light to find the surface
+	    its shadow lands on.
+	  * Samples are projected onto that surface, wrapped in a convex
+	    hull and clipped to the receiving face.
+	  * Overlapping shadows on the same face are merged with polygon
+	    subtraction, so two shadows never stack into a darker patch
+	    (this is what the old stencil buffer did).
+	  * Map shadows are baked per chunk into EditableMeshes (wedge
+	    triangles if EditableMesh is unavailable). Characters and moving
+	    parts use pooled wedge triangles refreshed every frame or so.
+	  * Shadows are black Neon: Neon ignores lighting, so there is no
+	    shine or reflection on them.
+	  * Roblox's own shadows are hidden per part (CastShadow), so the
+	    map's lighting and ambient stay exactly as the game made them.
 
 	Everything is controlled from the on-screen GUI (no keybinds).
 	Re-executing the script unloads the previous copy first.
@@ -46,14 +46,14 @@ end
 --// Settings (all editable from the GUI)
 local Settings = {
 	Enabled = true,
-	Darkness = 0.55,          -- 0..1, how dark shadows are
+	Darkness = 0.5,           -- 0..1, how dark shadows are
 	RenderDistance = 450,     -- studs around the camera
 	Quality = 2,              -- 1..4, sample density
-	MovingRate = 20,          -- moving / character shadow updates per second
+	MovingRate = 30,          -- character / moving shadow updates per second
 	SunThreshold = 1.5,       -- degrees the light must move before re-baking
-	FrameBudget = 4,          -- ms of work per frame for baking
+	FrameBudget = 4,          -- ms of baking work per frame
 	MaxMoving = 60,           -- max loose/moving parts with live shadows
-	HighlightMode = true,     -- stencil-style merge (no double-dark overlaps)
+	MergeOverlaps = true,     -- stencil-style: overlaps never get darker
 	MoonShadows = true,
 	CharacterShadows = true,
 	MovingShadows = true,
@@ -62,54 +62,45 @@ local Settings = {
 }
 
 --// Constants
-local CHUNK_SIZE = 96
-local SURFACE_OFFSET = 0.04
+local CHUNK_SIZE = 128
+local SURFACE_OFFSET = 0.05
 local WEDGE_THICKNESS = 0.02
 local MAX_RAY = 512
 local MAX_TRIS_PER_MESH = 8000
-local HL_PART_TRANSPARENCY = 0.98
+local MIN_CAST_HEIGHT = 0.3   -- casters flush with a surface don't shadow it
+local MERGE_CAP = 600         -- max merged polygons per face before merging stops
+local MIN_AREA = 0.002
 
 --// State
 local running = true
 local connections = {}
-local originalGlobalShadows = Lighting.GlobalShadows
 
 local info = {}          -- part -> {cf, chunk, dyn, still}
 local chunks = {}        -- key -> chunk
 local dynamicSet = {}    -- part -> true (loose / moving parts)
 local charModels = {}    -- model -> true (players and NPCs)
+local charParts = {}     -- model -> {list = {...}, t = time}
+local origCast = {}      -- part -> original CastShadow
+local staticReg = {}     -- receiver -> faceKey -> chunkKey -> merged polys
 local movingList = {}
 local currentLight, lightName = nil, "None"
 local bakedLight = nil
 local useEditable = false
-local stats = { tris = 0, dynTris = 0 }
+local stats = { dynTris = 0 }
 local indexDone = false
 
 --// Shadow container
-local Root = Instance.new("Model")
+local Root = Instance.new("Folder")
 Root.Name = "StencilShadows"
-local FakeHumanoid = Instance.new("Humanoid")
-FakeHumanoid.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
-FakeHumanoid.HealthDisplayType = Enum.HumanoidHealthDisplayType.AlwaysOff
-FakeHumanoid.Parent = Root
 local StaticFolder = Instance.new("Folder")
 StaticFolder.Name = "Static"
 StaticFolder.Parent = Root
 local DynFolder = Instance.new("Folder")
-DynFolder.Name = "Moving"
+DynFolder.Name = "Live"
 DynFolder.Parent = Root
-local HL = Instance.new("Highlight")
-HL.Name = "StencilMerge"
-HL.Adornee = Root
-HL.FillColor = Color3.new(0, 0, 0)
-HL.OutlineTransparency = 1
-HL.DepthMode = Enum.HighlightDepthMode.Occluded
-HL.Parent = Root
 Root.Parent = workspace
 
-local function shadowTransparency()
-	return Settings.HighlightMode and HL_PART_TRANSPARENCY or (1 - Settings.Darkness)
-end
+local SHADOW_COLOR = Color3.new(0, 0, 0)
 
 local function styleShadowPart(p)
 	p.Anchored = true
@@ -118,29 +109,20 @@ local function styleShadowPart(p)
 	p.CanQuery = false
 	p.CastShadow = false
 	p.Massless = true
-	p.Material = Enum.Material.SmoothPlastic
-	p.Color = Color3.new(0, 0, 0)
-	p.Transparency = shadowTransparency()
+	p.Material = Enum.Material.Neon -- unlit: no specular, no reflections
+	p.Reflectance = 0
+	p.Color = SHADOW_COLOR
+	p.Transparency = 1 - Settings.Darkness
 end
 
 local function applyVisuals()
-	HL.Enabled = Settings.HighlightMode
-	HL.FillTransparency = 1 - Settings.Darkness
-	local t = shadowTransparency()
+	local t = 1 - Settings.Darkness
 	for _, d in Root:GetDescendants() do
 		if d:IsA("BasePart") then d.Transparency = t end
 	end
 end
 
-local function applyLighting()
-	if Settings.Enabled and Settings.HideRobloxShadows then
-		Lighting.GlobalShadows = false
-	else
-		Lighting.GlobalShadows = originalGlobalShadows
-	end
-end
-
---// Budget helpers
+--// Budget helper
 local function makeBudget()
 	local start = os.clock()
 	return function()
@@ -151,7 +133,30 @@ local function makeBudget()
 	end
 end
 
---// Geometry helpers
+--// Roblox shadow hiding (per part, lighting untouched)
+local function getCast(p)
+	local o = origCast[p]
+	if o == nil then return p.CastShadow end
+	return o
+end
+
+local function hideCast(p)
+	if Settings.Enabled and Settings.HideRobloxShadows then
+		if origCast[p] == nil then origCast[p] = p.CastShadow end
+		if p.CastShadow then p.CastShadow = false end
+	end
+end
+
+local function restoreAllCast()
+	for p, o in origCast do
+		if p.Parent then pcall(function() p.CastShadow = o end) end
+	end
+	origCast = {}
+end
+
+--==================================================================
+--// 2D polygon helpers (polygons are CCW lists of {x, y})
+--==================================================================
 local function hull2D(pts)
 	table.sort(pts, function(a, b)
 		return a[1] < b[1] or (a[1] == b[1] and a[2] < b[2])
@@ -162,14 +167,14 @@ local function hull2D(pts)
 	local lower, upper = {}, {}
 	for i = 1, #pts do
 		local p = pts[i]
-		while #lower >= 2 and cross(lower[#lower - 1], lower[#lower], p) <= 1e-7 do
+		while #lower >= 2 and cross(lower[#lower - 1], lower[#lower], p) <= 1e-9 do
 			lower[#lower] = nil
 		end
 		lower[#lower + 1] = p
 	end
 	for i = #pts, 1, -1 do
 		local p = pts[i]
-		while #upper >= 2 and cross(upper[#upper - 1], upper[#upper], p) <= 1e-7 do
+		while #upper >= 2 and cross(upper[#upper - 1], upper[#upper], p) <= 1e-9 do
 			upper[#upper] = nil
 		end
 		upper[#upper + 1] = p
@@ -180,25 +185,127 @@ local function hull2D(pts)
 	return lower
 end
 
--- keep the side where (p - c):Dot(e) <= h
-local function clipPoly(poly, c, e, h)
+local function area2D(poly)
+	local a = 0
+	local n = #poly
+	for i = 1, n do
+		local p, q = poly[i], poly[i % n + 1]
+		a += p[1] * q[2] - q[1] * p[2]
+	end
+	return a * 0.5
+end
+
+local function withBox(poly)
+	local x0, y0, x1, y1 = math.huge, math.huge, -math.huge, -math.huge
+	for _, p in poly do
+		if p[1] < x0 then x0 = p[1] end
+		if p[1] > x1 then x1 = p[1] end
+		if p[2] < y0 then y0 = p[2] end
+		if p[2] > y1 then y1 = p[2] end
+	end
+	poly.x0, poly.y0, poly.x1, poly.y1 = x0, y0, x1, y1
+	return poly
+end
+
+-- keep the part where p[ax] <= lim (less) or p[ax] >= lim (not less)
+local function clipAxis(poly, ax, lim, less)
 	local out = {}
 	local n = #poly
 	for i = 1, n do
 		local A, B = poly[i], poly[i % n + 1]
-		local da = (A - c):Dot(e) - h
-		local db = (B - c):Dot(e) - h
+		local da = less and (A[ax] - lim) or (lim - A[ax])
+		local db = less and (B[ax] - lim) or (lim - B[ax])
 		if da <= 0 then out[#out + 1] = A end
 		if (da <= 0) ~= (db <= 0) then
-			out[#out + 1] = A + (B - A) * (da / (da - db))
+			local t = da / (da - db)
+			out[#out + 1] = { A[1] + (B[1] - A[1]) * t, A[2] + (B[2] - A[2]) * t }
 		end
 	end
 	return out
 end
 
--- If the receiver is a block and the hit is on one of its faces,
--- return that face so the shadow can be clipped to it.
+-- keep the side of line a->b that is left (keepLeft) or right
+local function clipEdge(poly, a, b, keepLeft)
+	local ex, ey = b[1] - a[1], b[2] - a[2]
+	local out = {}
+	local n = #poly
+	for i = 1, n do
+		local A, B = poly[i], poly[i % n + 1]
+		local sa = ex * (A[2] - a[2]) - ey * (A[1] - a[1])
+		local sb = ex * (B[2] - a[2]) - ey * (B[1] - a[1])
+		if not keepLeft then sa, sb = -sa, -sb end
+		if sa >= 0 then out[#out + 1] = A end
+		if (sa >= 0) ~= (sb >= 0) then
+			local t = sa / (sa - sb)
+			out[#out + 1] = { A[1] + (B[1] - A[1]) * t, A[2] + (B[2] - A[2]) * t }
+		end
+	end
+	return out
+end
+
+-- P minus Q (both convex, CCW) -> list of convex pieces
+local function difference(P, Q)
+	local out = {}
+	local rem = P
+	local n = #Q
+	for i = 1, n do
+		local a, b = Q[i], Q[i % n + 1]
+		local outside = clipEdge(rem, a, b, false)
+		if #outside >= 3 and area2D(outside) > MIN_AREA then
+			out[#out + 1] = withBox(outside)
+		end
+		rem = clipEdge(rem, a, b, true)
+		if #rem < 3 then break end
+	end
+	return out
+end
+
+local function subtract(pieces, Q)
+	local out = {}
+	for _, P in pieces do
+		if P.x1 <= Q.x0 or P.x0 >= Q.x1 or P.y1 <= Q.y0 or P.y0 >= Q.y1 then
+			out[#out + 1] = P
+		else
+			for _, d in difference(P, Q) do out[#out + 1] = d end
+		end
+	end
+	return out
+end
+
+-- Union-by-subtraction: returns non-overlapping convex pieces covering
+-- the union of `polys`, minus anything covered by `blockerLists`.
+local function mergePolys(polys, blockerLists)
+	local result = {}
+	for _, P in polys do
+		local pieces = { P }
+		if blockerLists then
+			for _, list in blockerLists do
+				for _, Q in list do
+					pieces = subtract(pieces, Q)
+					if #pieces == 0 then break end
+				end
+				if #pieces == 0 then break end
+			end
+		end
+		if #pieces > 0 and #result < MERGE_CAP then
+			local n = #result
+			for k = 1, n do
+				pieces = subtract(pieces, result[k])
+				if #pieces == 0 then break end
+			end
+		end
+		for _, pc in pieces do result[#result + 1] = pc end
+	end
+	return result
+end
+
+--==================================================================
+--// 3D helpers
+--==================================================================
 local AXES = { Vector3.xAxis, Vector3.yAxis, Vector3.zAxis }
+
+-- If the receiver is a block, return the face that was hit so the
+-- shadow can be clipped to it and merged with others on that face.
 local function blockFace(part, normal)
 	if not part:IsA("Part") or part.Shape ~= Enum.PartType.Block then return nil end
 	local cf = part.CFrame
@@ -213,18 +320,16 @@ local function blockFace(part, normal)
 	local half = part.Size * 0.5
 	local halves = { half.X, half.Y, half.Z }
 	local n = cf:VectorToWorldSpace(AXES[best] * sign)
-	local face = {
-		key = best * sign,
-		n = n,
-		c = cf.Position + n * halves[best],
-		clips = {},
-	}
+	local f = { key = best * sign, n = n, c = cf.Position + n * halves[best] }
+	local k = 1
 	for i = 1, 3 do
 		if i ~= best then
-			face.clips[#face.clips + 1] = { cf:VectorToWorldSpace(AXES[i]), halves[i] }
+			f["e" .. k] = cf:VectorToWorldSpace(AXES[i])
+			f["h" .. k] = halves[i]
+			k += 1
 		end
 	end
-	return face
+	return f
 end
 
 local function normalKey(n)
@@ -318,23 +423,38 @@ local function castRay(origin, dirU, params, allowDynamic)
 		local ok = true
 		if inst ~= Terrain then
 			if inst.Transparency >= 0.9 then
-				ok = false
+				ok = false -- invisible walls never receive shadows
 			elseif not allowDynamic then
 				local i = info[inst]
 				if not i or i.dyn then ok = false end
 			end
 		end
 		if ok then return r end
-		local travelled = (r.Position - origin).Magnitude + 0.02
-		remaining -= travelled
+		remaining -= (r.Position - origin).Magnitude + 0.02
 		if remaining <= 0 then return nil end
 		origin = r.Position + dirU * 0.02
 	end
 	return nil
 end
 
---// Shadow triangles for one caster, appended to `out` (flat list of Vector3s)
-local function casterTris(part, L, params, allowDynamic, out)
+--// Shadow polygons for one caster.
+--// Block faces go into `faces` (2D polygons, merged later);
+--// other receivers (terrain, meshes) go straight into `loose` triangles.
+local function getFace(faces, inst, f)
+	local byInst = faces[inst]
+	if not byInst then
+		byInst = {}
+		faces[inst] = byInst
+	end
+	local e = byInst[f.key]
+	if not e then
+		e = { n = f.n, c = f.c, e1 = f.e1, e2 = f.e2, polys = {} }
+		byInst[f.key] = e
+	end
+	return e
+end
+
+local function casterShadows(part, L, params, allowDynamic, faces, loose)
 	local pts = samplePoints(part, L)
 	local dirU = -L
 	local back = L * 0.08
@@ -347,17 +467,12 @@ local function casterTris(part, L, params, allowDynamic, out)
 		local r = castRay(o, dirU, params, allowDynamic)
 		if r then
 			local inst = r.Instance
+			local face = inst ~= Terrain and blockFace(inst, r.Normal) or nil
+			local key = face and face.key or (inst == Terrain and 0 or normalKey(r.Normal))
 			local byInst = index[inst]
 			if not byInst then
 				byInst = {}
 				index[inst] = byInst
-			end
-			local face, key
-			if inst == Terrain then
-				key = 0
-			else
-				face = blockFace(inst, r.Normal)
-				key = face and face.key or normalKey(r.Normal)
 			end
 			local g = byInst[key]
 			if not g then
@@ -372,18 +487,51 @@ local function casterTris(part, L, params, allowDynamic, out)
 	end
 
 	for _, g in groups do
+		local f = g.face
 		local n, p0
-		if g.face then
-			n, p0 = g.face.n, g.face.c
+		if f then
+			n, p0 = f.n, f.c
 		else
 			if g.inst ~= Terrain and g.c < 2 and g.inst.Size.Magnitude < 30 then
-				continue -- a single hit on a small curved receiver; skip to avoid floating shadows
+				continue -- one hit on a small curved receiver: skip, avoids floating shadows
 			end
 			n = g.sumN.Magnitude > 1e-4 and g.sumN.Unit or Vector3.yAxis
 			p0 = g.sumP / g.c
 		end
+
 		local denom = dirU:Dot(n)
-		if denom < -0.05 then
+		if denom > -0.05 then continue end -- surface faces away from the light
+
+		-- a caster flush with / below this surface (floor tiles next to
+		-- each other, stacked ground) does not shadow it
+		local maxH = -math.huge
+		for _, p in pts do
+			local h = (p - p0):Dot(n)
+			if h > maxH then maxH = h end
+		end
+		if maxH < MIN_CAST_HEIGHT then continue end
+
+		if f then
+			local proj = {}
+			for _, o in origins do
+				local t = (p0 - o):Dot(n) / denom
+				if t > -0.05 and t < MAX_RAY then
+					local q = o + dirU * t - f.c
+					proj[#proj + 1] = { q:Dot(f.e1), q:Dot(f.e2) }
+				end
+			end
+			if #proj >= 3 then
+				local poly = hull2D(proj)
+				if #poly >= 3 then poly = clipAxis(poly, 1, f.h1, true) end
+				if #poly >= 3 then poly = clipAxis(poly, 1, -f.h1, false) end
+				if #poly >= 3 then poly = clipAxis(poly, 2, f.h2, true) end
+				if #poly >= 3 then poly = clipAxis(poly, 2, -f.h2, false) end
+				if #poly >= 3 and area2D(poly) > MIN_AREA then
+					local e = getFace(faces, g.inst, f)
+					e.polys[#e.polys + 1] = withBox(poly)
+				end
+			end
+		else
 			local u, v = perpBasis(n)
 			local proj = {}
 			for _, o in origins do
@@ -396,24 +544,12 @@ local function casterTris(part, L, params, allowDynamic, out)
 			if #proj >= 3 then
 				local h = hull2D(proj)
 				if #h >= 3 then
-					local poly = table.create(#h)
-					for i, hp in h do poly[i] = hp[3] end
-					if g.face then
-						for _, cl in g.face.clips do
-							poly = clipPoly(poly, g.face.c, cl[1], cl[2])
-							if #poly < 3 then break end
-							poly = clipPoly(poly, g.face.c, -cl[1], cl[2])
-							if #poly < 3 then break end
-						end
-					end
-					if #poly >= 3 then
-						local off = n * SURFACE_OFFSET
-						local a = poly[1] + off
-						for k = 2, #poly - 1 do
-							out[#out + 1] = a
-							out[#out + 1] = poly[k] + off
-							out[#out + 1] = poly[k + 1] + off
-						end
+					local off = n * SURFACE_OFFSET
+					local a = h[1][3] + off
+					for k = 2, #h - 1 do
+						loose[#loose + 1] = a
+						loose[#loose + 1] = h[k][3] + off
+						loose[#loose + 1] = h[k + 1][3] + off
 					end
 				end
 			end
@@ -421,7 +557,64 @@ local function casterTris(part, L, params, allowDynamic, out)
 	end
 end
 
---// Wedge triangles
+local function faceTris(e, polys, out)
+	local base = e.c + e.n * SURFACE_OFFSET
+	local e1, e2 = e.e1, e.e2
+	for _, P in polys do
+		local a = base + e1 * P[1][1] + e2 * P[1][2]
+		for k = 2, #P - 1 do
+			out[#out + 1] = a
+			out[#out + 1] = base + e1 * P[k][1] + e2 * P[k][2]
+			out[#out + 1] = base + e1 * P[k + 1][1] + e2 * P[k + 1][2]
+		end
+	end
+end
+
+--// Static registry (lets live shadows avoid stacking on map shadows)
+local function regRemoveChunk(ch)
+	for _, r in ch.regs do
+		local byI = staticReg[r[1]]
+		if byI then
+			local byF = byI[r[2]]
+			if byF then
+				byF[ch.key] = nil
+				if next(byF) == nil then byI[r[2]] = nil end
+			end
+			if next(byI) == nil then staticReg[r[1]] = nil end
+		end
+	end
+	ch.regs = {}
+end
+
+local function regBlockers(inst, fkey, exceptKey)
+	local byI = staticReg[inst]
+	local byF = byI and byI[fkey]
+	if not byF then return nil end
+	local lists = {}
+	for k, list in byF do
+		if k ~= exceptKey then lists[#lists + 1] = list end
+	end
+	return lists
+end
+
+local function regAdd(ch, inst, fkey, polys)
+	local byI = staticReg[inst]
+	if not byI then
+		byI = {}
+		staticReg[inst] = byI
+	end
+	local byF = byI[fkey]
+	if not byF then
+		byF = {}
+		byI[fkey] = byF
+	end
+	byF[ch.key] = polys
+	ch.regs[#ch.regs + 1] = { inst, fkey }
+end
+
+--==================================================================
+--// Rendering: wedge triangles and EditableMesh baking
+--==================================================================
 local function newWedge()
 	local w = Instance.new("WedgePart")
 	w.TopSurface = Enum.SurfaceType.Smooth
@@ -452,7 +645,6 @@ local function placeTri(a, b, c, w1, w2)
 	return true
 end
 
---// EditableMesh baking
 local function destroyMeshes(list)
 	for _, m in list do
 		if m.part then m.part:Destroy() end
@@ -492,10 +684,8 @@ local function bakeEditable(tris, parent, budget)
 		local center = (mn + mx) / 2
 
 		local ok, em = pcall(function() return AssetService:CreateEditableMesh() end)
-		if not ok or not em then
-			-- out of EditableMesh memory: use wedges for this batch
-			for _, w in bakeWedges(table.move(tris, i, j, 1, {}), parent, budget) do list[#list + 1] = w end
-		else
+		local done = false
+		if ok and em then
 			for k = i, j, 3 do
 				local a = em:AddVertex(tris[k] - center)
 				local b = em:AddVertex(tris[k + 1] - center)
@@ -504,7 +694,7 @@ local function bakeEditable(tris, parent, budget)
 				em:AddTriangle(a, c, b) -- double sided
 				if budget and (k % 600 == 1) then budget() end
 			end
-			-- two tiny anchor triangles so the bounds never collapse to zero thickness
+			-- tiny anchors so the mesh bounds never collapse to zero thickness
 			for _, corner in { mn, mx } do
 				local p = corner - center
 				local a = em:AddVertex(p)
@@ -520,10 +710,13 @@ local function bakeEditable(tris, parent, budget)
 				mp.CFrame = CFrame.new(center)
 				mp.Parent = parent
 				list[#list + 1] = { part = mp, em = em }
+				done = true
 			else
 				pcall(function() em:Destroy() end)
-				for _, w in bakeWedges(table.move(tris, i, j, 1, {}), parent, budget) do list[#list + 1] = w end
 			end
+		end
+		if not done then
+			for _, w in bakeWedges(table.move(tris, i, j, 1, {}), parent, budget) do list[#list + 1] = w end
 		end
 		i = j + 1
 	end
@@ -536,7 +729,9 @@ local function bake(tris, parent, budget)
 	return bakeWedges(tris, parent, budget)
 end
 
+--==================================================================
 --// Part classification
+--==================================================================
 local function getCharModel(p)
 	local m = p.Parent
 	while m and m ~= workspace and m ~= game do
@@ -547,7 +742,7 @@ local function getCharModel(p)
 end
 
 local function canCast(p)
-	if not p.CastShadow then return false end
+	if not getCast(p) then return false end
 	local tr = p.Transparency
 	if tr >= 0.95 then return false end
 	if tr > 0.4 and not Settings.TransparentShadows then return false end
@@ -572,6 +767,7 @@ local function addToChunk(p, i)
 			parts = {},
 			count = 0,
 			meshes = {},
+			regs = {},
 			tris = 0,
 			built = false,
 			dirty = true,
@@ -610,11 +806,13 @@ local function toStatic(p, i)
 end
 
 local function indexPart(p)
-	if info[p] or not p:IsA("BasePart") or p == Terrain then return end
+	if info[p] or origCast[p] ~= nil or not p:IsA("BasePart") or p == Terrain then return end
 	if p:IsDescendantOf(Root) then return end
+	hideCast(p)
 	local cm = getCharModel(p)
 	if cm then
 		charModels[cm] = true
+		charParts[cm] = nil -- refresh its part list
 		return
 	end
 	local i = { cf = p.CFrame, still = os.clock() }
@@ -629,6 +827,12 @@ local function indexPart(p)
 end
 
 local function unindexPart(p)
+	-- give the part its own shadow setting back (it may just be reparenting)
+	local o = origCast[p]
+	if o ~= nil then
+		pcall(function() p.CastShadow = o end)
+		origCast[p] = nil
+	end
 	local i = info[p]
 	if not i then return end
 	removeFromChunk(p, i)
@@ -654,7 +858,12 @@ local function getLight()
 end
 
 local function markAllDirty()
-	for _, ch in chunks do ch.dirty = true end
+	-- the old map shadows stay on screen until each chunk is re-baked
+	staticReg = {}
+	for _, ch in chunks do
+		ch.regs = {}
+		ch.dirty = true
+	end
 end
 
 local function camPos()
@@ -667,7 +876,9 @@ local function chunkDistance(ch, cp)
 	return math.max(0, math.sqrt(dx * dx + dz * dz) - CHUNK_SIZE * 0.71)
 end
 
+--==================================================================
 --// Static chunk baker
+--==================================================================
 local function buildChunk(ch, L)
 	ch.dirty = false
 	ch.building = true
@@ -675,17 +886,33 @@ local function buildChunk(ch, L)
 	local budget = makeBudget()
 	local list = {}
 	for p in ch.parts do list[#list + 1] = p end
-	local tris = {}
+
+	local faces, loose = {}, {}
 	for _, p in list do
 		if not running then return end
 		if p.Parent and ch.parts[p] and canCast(p) then
 			local i = info[p]
 			if i then i.cf = p.CFrame end
-			casterTris(p, L, staticParams, false, tris)
+			casterShadows(p, L, staticParams, false, faces, loose)
 			budget()
 		end
 	end
 	if not running then return end
+
+	regRemoveChunk(ch)
+	local tris = loose
+	for inst, byKey in faces do
+		for fkey, e in byKey do
+			local polys = e.polys
+			if Settings.MergeOverlaps then
+				polys = mergePolys(polys, regBlockers(inst, fkey, ch.key))
+				budget()
+			end
+			regAdd(ch, inst, fkey, polys)
+			faceTris(e, polys, tris)
+		end
+	end
+
 	local newMeshes = bake(tris, StaticFolder, budget)
 	destroyMeshes(ch.meshes)
 	ch.meshes = newMeshes
@@ -695,6 +922,7 @@ local function buildChunk(ch, L)
 end
 
 local function unloadChunk(ch)
+	regRemoveChunk(ch)
 	destroyMeshes(ch.meshes)
 	ch.meshes = {}
 	ch.tris = 0
@@ -702,7 +930,9 @@ local function unloadChunk(ch)
 	ch.dirty = true
 end
 
---// Moving / character shadows (pooled wedges)
+--==================================================================
+--// Live shadows: characters and moving parts (pooled wedges)
+--==================================================================
 local pool, poolUsed = {}, 0
 local function getWedge()
 	poolUsed += 1
@@ -721,9 +951,22 @@ local function clearPool(from)
 	end
 end
 
+local function getCharacterParts(m)
+	local c = charParts[m]
+	local now = os.clock()
+	if c and now - c.t < 1 then return c.list end
+	local list = {}
+	for _, d in m:GetDescendants() do
+		if d:IsA("BasePart") and d.Name ~= "HumanoidRootPart" then
+			list[#list + 1] = d
+		end
+	end
+	charParts[m] = { list = list, t = now }
+	return list
+end
+
 local function updateDynamic(L)
-	poolUsed = 0
-	local tris = {}
+	local faces, loose = {}, {}
 	local cp = camPos()
 	local range = Settings.RenderDistance
 
@@ -731,15 +974,15 @@ local function updateDynamic(L)
 		for m in charModels do
 			if not m.Parent then
 				charModels[m] = nil
+				charParts[m] = nil
 				continue
 			end
-			local pivot = m.PrimaryPart or m:FindFirstChild("HumanoidRootPart") or m:FindFirstChildWhichIsA("BasePart")
+			local pivot = m:FindFirstChild("HumanoidRootPart") or m.PrimaryPart or m:FindFirstChildWhichIsA("BasePart")
 			if pivot and (pivot.Position - cp).Magnitude < range then
 				dynParams.FilterDescendantsInstances = { Root, m }
-				for _, p in m:GetChildren() do
-					if p:IsA("BasePart") and p.Name ~= "HumanoidRootPart"
-						and p.LocalTransparencyModifier < 0.9 and canCast(p) then
-						casterTris(p, L, dynParams, true, tris)
+				for _, p in getCharacterParts(m) do
+					if p.Parent and canCast(p) then
+						casterShadows(p, L, dynParams, true, faces, loose)
 					end
 				end
 			end
@@ -749,12 +992,25 @@ local function updateDynamic(L)
 	if Settings.MovingShadows then
 		for _, p in movingList do
 			if p.Parent and canCast(p) then
-				dynParams.FilterDescendantsInstances = { Root, p }
-				casterTris(p, L, dynParams, true, tris)
+				local m = p:FindFirstAncestorOfClass("Model")
+				dynParams.FilterDescendantsInstances = { Root, (m and m ~= workspace) and m or p }
+				casterShadows(p, L, dynParams, true, faces, loose)
 			end
 		end
 	end
 
+	local tris = loose
+	for inst, byKey in faces do
+		for fkey, e in byKey do
+			local polys = e.polys
+			if Settings.MergeOverlaps then
+				polys = mergePolys(polys, regBlockers(inst, fkey, nil))
+			end
+			faceTris(e, polys, tris)
+		end
+	end
+
+	poolUsed = 0
 	for k = 1, #tris, 3 do
 		local w1, w2 = getWedge(), getWedge()
 		if not placeTri(tris[k], tris[k + 1], tris[k + 2], w1, w2) then
@@ -783,8 +1039,8 @@ local function refreshMovingList()
 	movingList = list
 end
 
---// Movement checker: static parts that start moving become live,
---// live parts that stop for 2 seconds get baked back into the map.
+--// Movement checker: map parts that start moving get live shadows,
+--// live parts that stay still for 2 seconds get baked back into the map.
 local checkList, checkIdx = {}, 1
 local function rebuildCheckList()
 	checkList, checkIdx = {}, 1
@@ -829,6 +1085,26 @@ local function checkDynamic()
 	end
 end
 
+--// Apply / restore Roblox shadow hiding over everything known
+local function applyHide()
+	if Settings.Enabled and Settings.HideRobloxShadows then
+		task.spawn(function()
+			local budget = makeBudget()
+			local n = 0
+			for p in info do
+				hideCast(p)
+				n += 1
+				if n % 500 == 0 then budget() end
+			end
+			for m in charModels do
+				for _, p in getCharacterParts(m) do hideCast(p) end
+			end
+		end)
+	else
+		restoreAllCast()
+	end
+end
+
 --// EditableMesh support test
 do
 	local ok = pcall(function()
@@ -849,14 +1125,15 @@ end
 --// GUI
 --==================================================================
 local THEME = {
-	bg = Color3.fromRGB(24, 24, 28),
-	panel = Color3.fromRGB(34, 34, 40),
-	bar = Color3.fromRGB(52, 52, 60),
-	accent = Color3.fromRGB(230, 70, 50),
-	on = Color3.fromRGB(60, 170, 90),
-	off = Color3.fromRGB(150, 55, 55),
+	bg = Color3.fromRGB(22, 22, 26),
+	panel = Color3.fromRGB(32, 32, 38),
+	bar = Color3.fromRGB(50, 50, 58),
+	accent = Color3.fromRGB(225, 75, 50),
+	on = Color3.fromRGB(55, 160, 85),
+	off = Color3.fromRGB(70, 70, 80),
+	danger = Color3.fromRGB(160, 55, 55),
 	text = Color3.fromRGB(235, 235, 240),
-	dim = Color3.fromRGB(160, 160, 170),
+	dim = Color3.fromRGB(155, 155, 168),
 }
 
 local gui = Instance.new("ScreenGui")
@@ -876,6 +1153,12 @@ pcall(function()
 end)
 if not gui.Parent then gui.Parent = LocalPlayer:WaitForChild("PlayerGui") end
 
+local function connect(sig, fn)
+	local c = sig:Connect(fn)
+	connections[#connections + 1] = c
+	return c
+end
+
 local function corner(obj, r)
 	local c = Instance.new("UICorner")
 	c.CornerRadius = UDim.new(0, r or 6)
@@ -894,52 +1177,55 @@ local function label(parent, text, size, color)
 	return l
 end
 
+local WIDTH, HEIGHT = 290, 420
+
 local Main = Instance.new("Frame")
 Main.Name = "Main"
-Main.Size = UDim2.fromOffset(280, 400)
-Main.Position = UDim2.new(0, 20, 0.5, -200)
+Main.Size = UDim2.fromOffset(WIDTH, HEIGHT)
+Main.Position = UDim2.new(0, 20, 0.5, -HEIGHT / 2)
 Main.BackgroundColor3 = THEME.bg
 Main.BorderSizePixel = 0
 Main.Active = true
+Main.ClipsDescendants = true
 Main.Parent = gui
-corner(Main, 8)
+corner(Main, 10)
 local stroke = Instance.new("UIStroke")
 stroke.Color = THEME.accent
-stroke.Thickness = 1
-stroke.Transparency = 0.4
+stroke.Thickness = 1.5
+stroke.Transparency = 0.35
 stroke.Parent = Main
 
 local Title = Instance.new("TextButton")
-Title.Size = UDim2.new(1, 0, 0, 30)
+Title.Size = UDim2.new(1, 0, 0, 34)
 Title.BackgroundColor3 = THEME.panel
 Title.BorderSizePixel = 0
 Title.AutoButtonColor = false
 Title.Text = ""
 Title.Parent = Main
-corner(Title, 8)
-local titleText = label(Title, "  Stencil Shadows", 14)
+local titleText = label(Title, "Stencil Shadows", 15)
 titleText.Font = Enum.Font.GothamBold
-titleText.Size = UDim2.new(1, -70, 1, 0)
+titleText.Position = UDim2.fromOffset(12, 0)
+titleText.Size = UDim2.new(1, -90, 1, 0)
 
 local function titleButton(text, x, color)
 	local b = Instance.new("TextButton")
-	b.Size = UDim2.fromOffset(26, 22)
-	b.Position = UDim2.new(1, x, 0, 4)
+	b.Size = UDim2.fromOffset(28, 24)
+	b.Position = UDim2.new(1, x, 0, 5)
 	b.BackgroundColor3 = color
 	b.Text = text
 	b.TextColor3 = THEME.text
 	b.Font = Enum.Font.GothamBold
 	b.TextSize = 14
 	b.Parent = Title
-	corner(b, 5)
+	corner(b, 6)
 	return b
 end
-local MinBtn = titleButton("-", -60, THEME.bar)
-local CloseBtn = titleButton("X", -30, THEME.off)
+local MinBtn = titleButton("-", -66, THEME.bar)
+local CloseBtn = titleButton("X", -34, THEME.danger)
 
 local Body = Instance.new("ScrollingFrame")
-Body.Position = UDim2.fromOffset(0, 34)
-Body.Size = UDim2.new(1, 0, 1, -34)
+Body.Position = UDim2.fromOffset(0, 38)
+Body.Size = UDim2.new(1, 0, 1, -38)
 Body.BackgroundTransparency = 1
 Body.BorderSizePixel = 0
 Body.ScrollBarThickness = 4
@@ -948,10 +1234,10 @@ Body.AutomaticCanvasSize = Enum.AutomaticSize.Y
 Body.CanvasSize = UDim2.new()
 Body.Parent = Main
 local pad = Instance.new("UIPadding")
-pad.PaddingLeft = UDim.new(0, 10)
-pad.PaddingRight = UDim.new(0, 12)
+pad.PaddingLeft = UDim.new(0, 12)
+pad.PaddingRight = UDim.new(0, 14)
 pad.PaddingTop = UDim.new(0, 4)
-pad.PaddingBottom = UDim.new(0, 10)
+pad.PaddingBottom = UDim.new(0, 12)
 pad.Parent = Body
 local layout = Instance.new("UIListLayout")
 layout.Padding = UDim.new(0, 6)
@@ -971,12 +1257,6 @@ end
 local function isMove(input)
 	return input.UserInputType == Enum.UserInputType.MouseMovement
 		or input.UserInputType == Enum.UserInputType.Touch
-end
-
-local function connect(sig, fn)
-	local c = sig:Connect(fn)
-	connections[#connections + 1] = c
-	return c
 end
 
 -- window dragging
@@ -1008,6 +1288,7 @@ local function makeButton(text, color, callback)
 	b.TextColor3 = THEME.text
 	b.Font = Enum.Font.GothamBold
 	b.TextSize = 13
+	b.AutoButtonColor = true
 	b.LayoutOrder = nextOrder()
 	b.Parent = Body
 	corner(b, 6)
@@ -1015,35 +1296,63 @@ local function makeButton(text, color, callback)
 	return b
 end
 
+-- toggle row: label on the left, switch on the right
 local function makeToggle(text, key, onChange)
-	local b
+	local row = Instance.new("TextButton")
+	row.Size = UDim2.new(1, 0, 0, 28)
+	row.BackgroundColor3 = THEME.panel
+	row.AutoButtonColor = false
+	row.Text = ""
+	row.LayoutOrder = nextOrder()
+	row.Parent = Body
+	corner(row, 6)
+	local l = label(row, text, 13)
+	l.Position = UDim2.fromOffset(10, 0)
+	l.Size = UDim2.new(1, -60, 1, 0)
+
+	local track = Instance.new("Frame")
+	track.Size = UDim2.fromOffset(36, 18)
+	track.Position = UDim2.new(1, -44, 0.5, -9)
+	track.BorderSizePixel = 0
+	track.Parent = row
+	corner(track, 9)
+	local dot = Instance.new("Frame")
+	dot.Size = UDim2.fromOffset(14, 14)
+	dot.BackgroundColor3 = THEME.text
+	dot.BorderSizePixel = 0
+	dot.Parent = track
+	corner(dot, 7)
+
 	local function refresh()
-		b.Text = text .. ": " .. (Settings[key] and "ON" or "OFF")
-		b.BackgroundColor3 = Settings[key] and THEME.on or THEME.off
+		local on = Settings[key]
+		track.BackgroundColor3 = on and THEME.on or THEME.off
+		dot.Position = on and UDim2.fromOffset(20, 2) or UDim2.fromOffset(2, 2)
 	end
-	b = makeButton(text, THEME.bar, function()
+	connect(row.MouseButton1Click, function()
 		Settings[key] = not Settings[key]
 		refresh()
 		if onChange then onChange(Settings[key]) end
 	end)
-	b.Size = UDim2.new(1, 0, 0, 26)
-	b.Font = Enum.Font.GothamMedium
 	refresh()
-	return b, refresh
+	return row, refresh
 end
 
 local function makeSlider(text, key, min, max, step, onChange)
 	local row = Instance.new("Frame")
-	row.Size = UDim2.new(1, 0, 0, 38)
+	row.Size = UDim2.new(1, 0, 0, 40)
 	row.BackgroundTransparency = 1
 	row.LayoutOrder = nextOrder()
 	row.Parent = Body
 
-	local l = label(row, "", 12, THEME.dim)
-	l.Size = UDim2.new(1, 0, 0, 16)
+	local l = label(row, text, 12, THEME.dim)
+	l.Size = UDim2.new(1, -50, 0, 16)
+	local val = label(row, "", 12, THEME.text)
+	val.Size = UDim2.new(0, 50, 0, 16)
+	val.Position = UDim2.new(1, -50, 0, 0)
+	val.TextXAlignment = Enum.TextXAlignment.Right
 
 	local hit = Instance.new("TextButton")
-	hit.Size = UDim2.new(1, 0, 0, 18)
+	hit.Size = UDim2.new(1, 0, 0, 20)
 	hit.Position = UDim2.fromOffset(0, 18)
 	hit.BackgroundTransparency = 1
 	hit.Text = ""
@@ -1065,11 +1374,11 @@ local function makeSlider(text, key, min, max, step, onChange)
 	corner(fill, 3)
 
 	local knob = Instance.new("Frame")
-	knob.Size = UDim2.fromOffset(12, 12)
+	knob.Size = UDim2.fromOffset(14, 14)
 	knob.AnchorPoint = Vector2.new(0.5, 0.5)
 	knob.BackgroundColor3 = THEME.text
 	knob.Parent = bar
-	corner(knob, 6)
+	corner(knob, 7)
 
 	local fmt = step < 1 and "%.2f" or "%d"
 	local function refresh()
@@ -1077,7 +1386,7 @@ local function makeSlider(text, key, min, max, step, onChange)
 		local rel = (v - min) / (max - min)
 		fill.Size = UDim2.new(rel, 0, 1, 0)
 		knob.Position = UDim2.new(rel, 0, 0.5, 0)
-		l.Text = text .. ":  " .. string.format(fmt, v)
+		val.Text = string.format(fmt, v)
 	end
 
 	local function setFromX(x)
@@ -1108,20 +1417,20 @@ local function makeSlider(text, key, min, max, step, onChange)
 end
 
 local function header(text)
-	local l = label(Body, text, 12, THEME.accent)
+	local l = label(Body, text, 11, THEME.accent)
 	l.Font = Enum.Font.GothamBold
-	l.Size = UDim2.new(1, 0, 0, 16)
+	l.Size = UDim2.new(1, 0, 0, 18)
+	l.TextYAlignment = Enum.TextYAlignment.Bottom
 	l.LayoutOrder = nextOrder()
 end
 
--- Main toggle (replaces the old "9" key)
+-- main switch (replaces the old "9" key)
 local function setEnabled(on)
 	Settings.Enabled = on
 	Root.Parent = (on and currentLight) and workspace or nil
-	applyLighting()
+	applyHide()
 end
-
-local _, refreshMain = makeToggle("Shadows", "Enabled", setEnabled)
+makeToggle("Shadows enabled", "Enabled", setEnabled)
 
 local Status = label(Body, "Loading...", 11, THEME.dim)
 Status.Size = UDim2.new(1, 0, 0, 58)
@@ -1131,34 +1440,34 @@ Status.LayoutOrder = nextOrder()
 
 header("LOOK")
 makeSlider("Darkness", "Darkness", 0.1, 0.95, 0.05, applyVisuals)
-makeToggle("Stencil merge (no overlap)", "HighlightMode", applyVisuals)
-makeToggle("Hide Roblox shadows", "HideRobloxShadows", applyLighting)
+makeToggle("Merge overlaps (stencil)", "MergeOverlaps", markAllDirty)
+makeToggle("Hide Roblox shadows", "HideRobloxShadows", applyHide)
 makeToggle("Moon shadows at night", "MoonShadows")
 
 header("WHAT CASTS SHADOWS")
-makeToggle("Characters", "CharacterShadows")
+makeToggle("Players / NPCs", "CharacterShadows")
 makeToggle("Loose / moving parts", "MovingShadows")
 makeToggle("Transparent parts", "TransparentShadows", markAllDirty)
 
 header("PERFORMANCE")
 makeSlider("Render distance", "RenderDistance", 100, 1500, 25)
 makeSlider("Quality", "Quality", 1, 4, 1, markAllDirty)
-makeSlider("Moving updates / sec", "MovingRate", 5, 60, 1)
+makeSlider("Live updates / sec", "MovingRate", 5, 60, 1)
 makeSlider("Max moving parts", "MaxMoving", 0, 300, 10)
 makeSlider("Frame budget (ms)", "FrameBudget", 1, 12, 1)
 makeSlider("Re-bake after sun moves (deg)", "SunThreshold", 0.5, 10, 0.5)
 
 header("ACTIONS")
 makeButton("Rebuild all shadows", THEME.bar, function()
+	staticReg = {}
 	for _, ch in chunks do unloadChunk(ch) end
 end)
 
--- minimise
 local minimized = false
 connect(MinBtn.MouseButton1Click, function()
 	minimized = not minimized
 	Body.Visible = not minimized
-	Main.Size = minimized and UDim2.fromOffset(280, 30) or UDim2.fromOffset(280, 400)
+	Main.Size = minimized and UDim2.fromOffset(WIDTH, 34) or UDim2.fromOffset(WIDTH, HEIGHT)
 	MinBtn.Text = minimized and "+" or "-"
 end)
 
@@ -1170,21 +1479,18 @@ local function Unload()
 	running = false
 	for _, c in connections do pcall(function() c:Disconnect() end) end
 	for _, ch in chunks do destroyMeshes(ch.meshes) end
-	Lighting.GlobalShadows = originalGlobalShadows
+	restoreAllCast()
 	pcall(function() Root:Destroy() end)
 	pcall(function() gui:Destroy() end)
 	G.__StencilShadows = nil
 end
 G.__StencilShadows = { Unload = Unload, Settings = Settings }
 connect(CloseBtn.MouseButton1Click, Unload)
-makeButton("Unload script", THEME.off, Unload)
+makeButton("Unload script", THEME.danger, Unload)
 
 --==================================================================
 --// Startup
 --==================================================================
-applyVisuals()
-applyLighting()
-
 connect(workspace.DescendantAdded, function(d)
 	if d:IsA("BasePart") then indexPart(d) end
 end)
@@ -1239,10 +1545,10 @@ task.spawn(function()
 				local d = chunkDistance(ch, cp)
 				if d > range + CHUNK_SIZE then
 					if ch.built then unloadChunk(ch) end
-				elseif d <= range and ch.dirty and not ch.building and ch.count > 0 then
+				elseif ch.count <= 0 then
+					if ch.built then unloadChunk(ch) end
+				elseif d <= range and ch.dirty and not ch.building then
 					if not bestD or d < bestD then best, bestD = ch, d end
-				elseif ch.count <= 0 and ch.built then
-					unloadChunk(ch)
 				end
 			end
 			if best then
@@ -1254,16 +1560,14 @@ task.spawn(function()
 				did = true
 			end
 		end
-		if not did then task.wait(0.25) else RunService.Heartbeat:Wait() end
+		if did then RunService.Heartbeat:Wait() else task.wait(0.25) end
 	end
 end)
 
--- moving shadows, movement checker, status
-local lastDyn, lastList, lastCheck, lastStatus = 0, 0, 0, 0
-connect(RunService.Heartbeat, function()
-	if not running then return end
+-- live shadows, movement checker, status
+local lastDyn, lastList, lastStatus, lastWarn = 0, 0, 0, 0
+local function step()
 	local now = os.clock()
-
 	if Settings.Enabled and currentLight then
 		if now - lastList > 0.5 then
 			lastList = now
@@ -1273,10 +1577,9 @@ connect(RunService.Heartbeat, function()
 		checkStatic(400)
 		if now - lastDyn >= 1 / Settings.MovingRate then
 			lastDyn = now
-			local ok, err = pcall(updateDynamic, currentLight)
-			if not ok then warn("[StencilShadows] " .. tostring(err)) end
+			updateDynamic(currentLight)
 		end
-	elseif poolUsed > 0 or (pool[1] and pool[1].Parent) then
+	elseif #pool > 0 and pool[1].Parent then
 		poolUsed = 0
 		clearPool(1)
 	end
@@ -1294,12 +1597,24 @@ connect(RunService.Heartbeat, function()
 			end
 		end
 		Status.Text = string.format(
-			(indexDone and "" or "Indexing map...\n") .. "Light: %s   Mode: %s\nChunks: %d / %d   Map tris: %d\nLive: %d parts, %d tris",
+			"%sLight: %s  |  %s\nMap chunks: %d / %d  (%d tris)\nLive: %d chars, %d parts, %d tris",
+			indexDone and "" or "Scanning map...\n",
 			lightName,
-			useEditable and "EditableMesh" or "Wedge parts",
-			built, total, tris, #movingList, stats.dynTris
+			useEditable and "EditableMesh" or "Part triangles",
+			built, total, tris,
+			(function() local n = 0 for _ in charModels do n += 1 end return n end)(),
+			#movingList, stats.dynTris
 		)
+	end
+end
+
+connect(RunService.Heartbeat, function()
+	if not running then return end
+	local ok, err = pcall(step)
+	if not ok and os.clock() - lastWarn > 5 then
+		lastWarn = os.clock()
+		warn("[StencilShadows] " .. tostring(err))
 	end
 end)
 
-print("[StencilShadows] loaded (" .. (useEditable and "EditableMesh" or "wedge fallback") .. ")")
+print("[StencilShadows] v2 loaded (" .. (useEditable and "EditableMesh" or "part triangles") .. ")")
